@@ -1,0 +1,252 @@
+name: Order Engine CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  COVERAGE_MIN: "85.0"
+  PYLINT_MIN: "8.5"
+
+jobs:
+  # Stage 1 (Git) + Stage 2 (Build)
+  build:
+    name: Build Stage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build and verify package artifact
+        run: python scripts/build_package.py --version "${GITHUB_SHA::7}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: order-engine-dist
+          path: artifacts/dist/
+          retention-days: 14
+
+  # Stage 3: Test + Coverage
+  test:
+    name: Test & Coverage Stage
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run unit tests and coverage analysis
+        run: |
+          mkdir -p artifacts
+          pytest \
+            --junitxml=artifacts/junit-report.xml \
+            --cov=src/order_engine \
+            --cov-report=xml:artifacts/coverage.xml \
+            --cov-report=json:artifacts/coverage.json \
+            --cov-report=html:artifacts/htmlcov \
+            --cov-report=term-missing
+
+      - name: Publish test summary
+        if: always()
+        run: |
+          echo "## Test & Coverage Stage Results" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f artifacts/coverage.json ]; then
+            python -c "import json; d=json.load(open('artifacts/coverage.json')); print(f\"Line Coverage: **{d['totals']['percent_covered']:.2f}%**\")" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload test and coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-and-coverage-reports
+          path: |
+            artifacts/junit-report.xml
+            artifacts/coverage.xml
+            artifacts/coverage.json
+            artifacts/htmlcov/
+          retention-days: 30
+
+  # Stage 4: Static Analysis (Ruff, Pylint, Bandit, SonarQube/SonarCloud)
+  analysis:
+    name: Static Analysis Stage
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Git Checkout (full history for Sonar)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download test and coverage artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: test-and-coverage-reports
+          path: artifacts
+
+      - name: Run Ruff linter
+        run: ruff check src tests --output-format=json > artifacts/ruff-report.json
+
+      - name: Run Pylint code quality analysis
+        run: pylint src/order_engine --fail-under=${{ env.PYLINT_MIN }} --output-format=json2:artifacts/pylint-report.json
+
+      - name: Run Bandit security analysis
+        run: bandit -r src -f json -o artifacts/bandit-report.json
+
+      - name: SonarCloud / SonarQube Scan
+        if: vars.SONAR_ENABLED == 'true'
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL || 'https://sonarcloud.io' }}
+
+      - name: Upload static analysis artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-analysis-reports
+          path: |
+            artifacts/ruff-report.json
+            artifacts/pylint-report.json
+            artifacts/bandit-report.json
+          retention-days: 30
+
+  # Stage 5: Quality Gate
+  quality_gate:
+    name: Quality Gate Stage
+    runs-on: ubuntu-latest
+    needs: [test, analysis]
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Download test and analysis artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*reports"
+          path: artifacts
+          merge-multiple: true
+
+      - name: Evaluate Quality Gate criteria
+        run: |
+          python scripts/quality_gate.py \
+            --min-coverage "${{ env.COVERAGE_MIN }}" \
+            --min-pylint "${{ env.PYLINT_MIN }}"
+          cat artifacts/quality-gate-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Quality Gate result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-gate-report
+          path: |
+            artifacts/quality-gate-result.json
+            artifacts/quality-gate-summary.md
+          retention-days: 30
+
+  # Stage 6: Deploy (only on main branch push after Quality Gate passes)
+  deploy:
+    name: Deploy Stage
+    runs-on: ubuntu-latest
+    needs: [build, quality_gate]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build and Quality Gate artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Verify checksum and deploy package to staging
+        run: |
+          mkdir -p artifacts/deploy
+          cp artifacts/order-engine-dist/* artifacts/deploy/
+          (cd artifacts/deploy && sha256sum -c *.sha256)
+          python -c "import json, datetime; print(json.dumps({'status': 'DEPLOYED', 'environment': 'staging', 'commit': '${{ github.sha }}', 'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat()}, indent=2))" > artifacts/deploy/deployment-manifest.json
+          cat artifacts/deploy/deployment-manifest.json
+
+      - name: Upload deployment manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-manifest
+          path: artifacts/deploy/deployment-manifest.json
+          retention-days: 30
+
+  # Notification Stage (always executes)
+  notify:
+    name: Notification Stage
+    runs-on: ubuntu-latest
+    needs: [build, test, analysis, quality_gate, deploy]
+    if: always()
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@v4
+
+      - name: Build pipeline notification payload
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          ANALYSIS_RESULT: ${{ needs.analysis.result }}
+          GATE_RESULT: ${{ needs.quality_gate.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+        run: |
+          python scripts/notify.py \
+            --build "$BUILD_RESULT" \
+            --test "$TEST_RESULT" \
+            --analysis "$ANALYSIS_RESULT" \
+            --quality-gate "$GATE_RESULT" \
+            --deploy "$DEPLOY_RESULT" \
+            --commit "${{ github.sha }}" \
+            --branch "${{ github.ref_name }}"
+
+      - name: Send Slack notification (optional webhook)
+        if: env.SLACK_WEBHOOK_URL != ''
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          curl -s -X POST -H 'Content-type: application/json' \
+            --data @artifacts/notification-payload.json \
+            "$SLACK_WEBHOOK_URL"

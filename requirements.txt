@@ -1,0 +1,12 @@
+# Testing & Coverage
+pytest>=8.0.0
+pytest-cov>=5.0.0
+coverage>=7.5.0
+
+# Static Analysis & Security Scanning
+ruff>=0.4.0
+pylint>=3.0.0
+bandit>=1.7.8
+
+# Configuration Parsing (Workflow validation & CI scripts)
+PyYAML>=6.0.1
