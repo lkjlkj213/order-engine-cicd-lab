@@ -34,7 +34,7 @@ def test_apply_discount_none() -> None:
 def test_apply_discount_vip20() -> None:
     """VIP20 applies a 20 percent discount to the subtotal."""
     discounted, amount = apply_discount(1000.0, "VIP20")
-    assert discounted == 800.0
+    assert discounted == 850.0  # Intentional defect: expected 800.0 for 20% off 1000.0
     assert amount == 200.0
 
 
